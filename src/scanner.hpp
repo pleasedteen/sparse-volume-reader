@@ -7,8 +7,10 @@
 namespace vd {
 
 // Streaming scan of an archive: feeds bytes in file order and reports, for
-// each record, the image id and its extent descriptors. Payload data is never
-// retained; only one record is buffered at a time.
+// each record, the image id and a view of its validated body. Payload data is
+// never retained; only one record is buffered at a time. The body pointer is
+// only valid for the duration of the callback, so a subclass that wants the
+// descriptors must copy the fields it needs immediately.
 class RecordScanner {
 public:
     void feed(uint64_t off, const uint8_t* data, size_t len);
@@ -25,13 +27,11 @@ public:
     const std::string& error() const { return error_; }
 
 protected:
-    struct ExtentDesc {
-        uint64_t data_off;
-        uint64_t len;
-        uint64_t payload_off;  // absolute archive offset of this extent
-    };
+    // A structurally valid, CRC-checked record. `body` has body_len bytes;
+    // `payload_abs` is the absolute archive offset of the first payload byte.
     virtual void on_record(uint64_t image_id, uint64_t image_size,
-                           const std::vector<ExtentDesc>& extents) = 0;
+                           const uint8_t* body, uint64_t body_len,
+                           uint64_t payload_abs) = 0;
     // A record belongs to `image_id` but fails an integrity or structural
     // check, or is truncated by end of file.
     virtual void on_damaged_record(uint64_t image_id) { (void)image_id; }

@@ -46,7 +46,7 @@
 namespace {
 
 constexpr uint64_t kMaxRequest = 1ull << 30;  // 1 GiB per request
-constexpr size_t kIoChunk = 256 * 1024;
+constexpr size_t kIoChunk = 128 * 1024;
 constexpr uint32_t kOpRead = 0;
 constexpr uint32_t kOpList = 1;
 constexpr uint32_t kOk = 0;
@@ -153,32 +153,44 @@ bool stream_range(int cfd, int afd, const vd::Catalog::ImageInfo& im, uint64_t o
     static const uint8_t zeros[kIoChunk] = {0};
     uint64_t cur = off;
     uint64_t end = off + len;
-    size_t idx = 0;
-    // First extent whose end is beyond cur.
-    {
-        size_t lo = 0, hi = im.map.size();
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            const auto& e = im.map[mid];
-            if (e.data_off + e.len <= cur) lo = mid + 1;
-            else hi = mid;
-        }
-        idx = lo;
+    // First extent whose end is beyond cur, found by binary search over the
+    // packed, data_off-sorted slot array (held in fixed-size chunks).
+    size_t first = 0, count = (size_t)im.count;
+    while (first < count) {
+        size_t mid = first + (count - first) / 2;
+        uint64_t d, f;
+        uint32_t l;
+        im.slot_at(mid, d, f, l);
+        if (d + l <= cur) first = mid + 1;
+        else count = mid;
     }
+    size_t idx = first;
+    count = (size_t)im.count;
     while (cur < end) {
-        uint64_t gap = end;
-        if (idx < im.map.size()) gap = std::min(gap, im.map[idx].data_off);
-        if (gap > cur) {
-            uint64_t n = gap - cur;
+        uint64_t next_off = end;
+        uint64_t next_end = end;
+        uint64_t next_file = 0;
+        uint32_t next_len = 0;
+        if (idx < count) {
+            uint64_t d, f;
+            uint32_t l;
+            im.slot_at(idx, d, f, l);
+            next_off = std::min(next_off, d);
+            next_end = d + l;
+            next_file = f;
+            next_len = l;
+        }
+        if (next_off > cur) {
+            uint64_t n = next_off - cur;
             while (n) {
                 size_t k = (size_t)std::min<uint64_t>(n, kIoChunk);
                 if (!write_full(cfd, zeros, k)) return false;
                 n -= k;
             }
-            cur = gap;
+            cur = next_off;
             continue;
         }
-        if (idx >= im.map.size()) {
+        if (idx >= count) {
             uint64_t n = end - cur;
             while (n) {
                 size_t k = (size_t)std::min<uint64_t>(n, kIoChunk);
@@ -187,10 +199,8 @@ bool stream_range(int cfd, int afd, const vd::Catalog::ImageInfo& im, uint64_t o
             }
             break;
         }
-        const auto& e = im.map[idx];
-        uint64_t ext_end = e.data_off + e.len;
-        uint64_t take = std::min(end, ext_end) - cur;
-        uint64_t file_at = e.file_off + (cur - e.data_off);
+        uint64_t take = std::min(end, next_end) - cur;
+        uint64_t file_at = next_file + (cur - next_off);
         uint64_t n = take;
         while (n) {
             size_t k = (size_t)std::min<uint64_t>(n, kIoChunk);
@@ -200,7 +210,8 @@ bool stream_range(int cfd, int afd, const vd::Catalog::ImageInfo& im, uint64_t o
             n -= k;
         }
         cur += take;
-        if (cur >= ext_end) ++idx;
+        if (cur >= next_end) ++idx;
+        (void)next_len;
     }
     return true;
 }
@@ -301,7 +312,7 @@ int open_archive(const char* path, uint64_t* size_out) {
 }
 
 bool scan_archive(int fd, uint64_t size, vd::Catalog& cat) {
-    std::vector<uint8_t> buf(1u << 20);
+    std::vector<uint8_t> buf(16u * 1024u);
     uint64_t off = 0;
     while (off < size) {
         size_t n = (size_t)std::min<uint64_t>(size - off, buf.size());
@@ -315,10 +326,6 @@ bool scan_archive(int fd, uint64_t size, vd::Catalog& cat) {
     cat.finish();
     if (!cat.error().empty()) {
         fprintf(stderr, "vdarchd: archive scan failed: %s\n", cat.error().c_str());
-        return false;
-    }
-    if (cat.global_overflow()) {
-        fprintf(stderr, "vdarchd: archive exceeds the extent catalog budget; refusing\n");
         return false;
     }
     return true;
@@ -418,8 +425,8 @@ int cmd_list(const char* archive) {
            archive, size, cat.records(), cat.damaged_records());
     for (const auto& kv : cat.images()) {
         const auto& im = kv.second;
-        printf("image %" PRIu64 " size %" PRIu64 " extents %zu stored %" PRIu64 " %s%s%s\n",
-               kv.first, im.size, im.map.size(), im.stored,
+        printf("image %" PRIu64 " size %" PRIu64 " extents %" PRIu64 " stored %" PRIu64 " %s%s%s\n",
+               kv.first, im.size, im.count, im.stored,
                im.broken ? "BROKEN" : "ok", im.broken ? ": " : "",
                im.broken ? im.reason.c_str() : "");
     }

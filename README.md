@@ -16,12 +16,17 @@ The archive is a flat stream of self-delimiting, independently checksummed
 records. One image can span many records, records of different images can
 interleave, extents can be stored in any order and leave holes. At startup the
 service makes **one streaming pass** over the archive, keeping only a compact
-extent catalog (`data_off`, `archive_off`, `len` per extent, 20 B packed) —
-never the record payloads. A read then computes, for the requested logical
+extent catalog — never the record payloads. Each extent occupies a packed
+13-byte slot: a 40-bit logical offset, a 16-bit record index, a 24-bit offset
+of the bytes inside that record's payload, and a 24-bit length. The record
+index points at a small per-image table of payload base offsets, so absolute
+archive offsets keep their full 64-bit range without widening the slot. Slots
+live in fixed-size chunks and are sorted **in place** (no second copy of the
+catalog is ever allocated). A read then computes, for the requested logical
 range, which parts are holes (write zeroes) and which come from extents (copy
-the bytes straight from the archive with `pread` into a 256 KiB buffer). Memory
-use is therefore bounded by the descriptor count, not by image size, request
-size, or the size of the archive.
+the bytes straight from the archive with `pread` into a 128 KiB buffer).
+Memory use is therefore bounded by the descriptor count, not by image size,
+request size, or the size of the archive.
 
 ## Archive format (`VDARC001`)
 
@@ -143,14 +148,18 @@ deterministic.
 
 ## Memory budget
 
-The 1 TiB image with ≥192 MiB of scattered extents, reading a 128 MiB range
-that mixes holes and data, stays far under the 64 MiB RSS ceiling — measured at
-about 13–14 MiB peak for both valid and corrupted images (see the `[large]` and
-`[large-broken]` test cases). Scanned record bodies are bounded by the 4 MiB
-`body_len` limit; only one record is buffered at a time; read streaming uses a
-256 KiB buffer; descriptors are stored packed (20 B each). The catalog is
-capped at 1 Mi descriptors — measured at ~37 MiB peak — and the service
-refuses an archive whose index would exceed the cap.
+The 1 TiB image with 192 MiB of data spread across **4,194,304 out-of-order
+extents**, reading a 128 MiB range that mixes holes and data, stays under the
+64 MiB RSS ceiling — measured at about 62.5 MiB peak for the valid image and
+about 11–12 MiB peak for the corrupted one (the invalid image's catalog is
+released, see the `[fragmented]` and `[fragmented-broken]` test cases).
+Scanned record bodies are bounded by the 4 MiB `body_len` limit; only one
+record is buffered at a time; reads stream through a 128 KiB buffer. At
+13 bytes per slot the 4,194,304-extent catalog itself is ~52 MiB, sorted in
+place so validation never needs a second copy. A safety valve of 6 Mi
+descriptors bounds a hostile archive; an image that would exceed it (or the
+slot field widths) is marked broken individually rather than growing without
+bound, and every other image stays readable.
 
 ## Replay the local comparison
 
@@ -167,7 +176,10 @@ response against the reference:
 sparse images (holes read as zero), every damage kind (`bad-crc`, `short`,
 `overlap`, `oob`, `bad-frame`, `truncate`, `noisy`), recovery through the
 trailer, fail-closed on unattributable loss, the 1 TiB / 128 MiB RSS case for
-valid and broken images, and SIGTERM lifecycle.
+valid and broken images, the exact 4,194,304-extent fragmentation workload for
+both, whole-image rejection (zero returned bytes) when a final record overlaps
+an earlier extent by even one byte or declares more data than it stores, and
+the SIGTERM lifecycle.
 
 Manual equivalent:
 

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin")
@@ -26,6 +27,12 @@ REFVD = os.path.join(ROOT, "tools", "refvd.py")
 MAGIC = b"VDRQ"
 OP_READ, OP_LIST = 0, 1
 OK, ERR = 0, 1
+
+
+def is_error_zero(srv, image, off, ln):
+    """A read must return the error status and no file bytes at all."""
+    st, msg, data = srv.read(image, off, ln)
+    return st == ERR and isinstance(msg, str) and data == b""
 
 failures = []
 
@@ -388,6 +395,137 @@ def test_resync(tmp):
     srv.stop()
 
 
+def test_fragmented(tmp):
+    print("[fragmented] 1 TiB image, 192 MiB across 4194304 out-of-order extents")
+    arch = os.path.join(tmp, "frag.vda")
+    tib = 1 << 40
+    mib = 1 << 20
+    extents = 1 << 22  # 4194304
+    expect = build(arch, 7, ["1:%d:%d:201326592" % (tib, extents)])
+    check(expect.get(1) == "ok", "builder emits a valid 4 Mi-extent archive")
+    # Every record body must stay within the 4 MiB format limit regardless of
+    # how small the extents are; otherwise a conforming reader rejects it.
+    with open(arch, "rb") as f:
+        blob = f.read()
+    pos = 0
+    max_body = 0
+    parsed_all = True
+    while pos < len(blob):
+        if blob[pos:pos + 8] != b"VDARC001":
+            parsed_all = False
+            break
+        body_len = struct.unpack_from("<I", blob, pos + 8)[0]
+        max_body = max(max_body, body_len)
+        if not (24 <= body_len <= 4 * 1024 * 1024):
+            parsed_all = False
+            break
+        tpos = pos + 28 + body_len
+        if blob[tpos:tpos + 8] != b"VDARCEND":
+            parsed_all = False
+            break
+        pos = tpos + 28
+    check(parsed_all and pos == len(blob) and max_body <= 4 * 1024 * 1024,
+          "all record bodies within the 4 MiB limit (max %d)" % max_body)
+    ref = ref_scan(arch)
+    check("extents 4194304" in ref and " ok" in ref.split("image 1", 1)[1].splitlines()[0],
+          "reference indexes all 4194304 extents")
+    listen = os.path.join(tmp, "frag.sock")
+    srv = Server(arch, listen, stats=os.path.join(tmp, "frag-stats.txt"))
+    st, ids = srv.list()
+    check(st == OK and ids == [1], "fragmented archive lists the image")
+    off = tib // 2 - 64 * mib
+    ln = 128 * mib
+    st, msg, data = srv.read(1, off, ln)
+    check(st == OK and len(data) == ln, "128 MiB mixed range read succeeds")
+    check(data == ref_read(arch, 1, off, ln), "fragmented 128 MiB read matches reference")
+    peak = srv.stop()
+    check(peak is not None and peak < 64 * 1024,
+          "fragmented peak RSS %s KiB under 64 MiB" % peak)
+
+
+def test_fragmented_broken(tmp):
+    print("[fragmented-broken] 4 Mi-extent image with a damaged record")
+    arch = os.path.join(tmp, "frag-bad.vda")
+    tib = 1 << 40
+    mib = 1 << 20
+    extents = 1 << 22
+    build(arch, 7,
+          ["1:%d:%d:201326592" % (tib, extents), "2:%d:1000:33554432" % tib],
+          ["bad-crc:1"])
+    listen = os.path.join(tmp, "frag-bad.sock")
+    srv = Server(arch, listen, stats=os.path.join(tmp, "frag-bad-stats.txt"))
+    off = tib // 2 - 64 * mib
+    ln = 128 * mib
+    st, msg, data = srv.read(1, off, ln)
+    check(st == ERR and data == b"", "broken fragmented image returns zero bytes")
+    st, msg, data = srv.read(2, off, ln)
+    check(st == OK and data == ref_read(arch, 2, off, ln),
+          "neighbour image unaffected by the broken fragmented image")
+    peak = srv.stop()
+    check(peak is not None and peak < 64 * 1024,
+          "broken fragmented peak RSS %s KiB under 64 MiB" % peak)
+
+
+def _craft_record(path, image_id, image_size, entries):
+    # entries: list of (data_off, declared_len, payload_bytes)
+    if not os.path.exists(path):
+        open(path, "w").close()
+    count = len(entries)
+    payload = b"".join(e[2] for e in entries)
+    body_len = 20 + 16 * count + 4 + len(payload)
+    body = struct.pack("<QQI", image_id, image_size, count)
+    for data_off, declared, _ in entries:
+        body += struct.pack("<QII", data_off, declared, 0)
+    body += struct.pack("<I", count) + payload
+    body_crc = zlib.crc32(body) & 0xFFFFFFFF
+    head = struct.pack("<I", body_len) + struct.pack("<Q", image_id)
+    frame_crc = zlib.crc32(head) & 0xFFFFFFFF
+    frame = b"VDARC001" + head + struct.pack("<I", frame_crc) + struct.pack("<I", body_crc)
+    trailer_head = b"VDARCEND" + struct.pack("<II", body_len, body_crc) + struct.pack("<Q", image_id)
+    trailer = trailer_head + struct.pack("<I", zlib.crc32(trailer_head) & 0xFFFFFFFF)
+    with open(path, "ab") as f:
+        f.write(frame + body + trailer)
+
+
+def test_last_record_invalidation(tmp):
+    print("[last-record] one-byte overlap and short data reject the whole image")
+    tib = 1 << 40
+    # Case 1: a final record whose extent overlaps an earlier one by one byte.
+    arch = os.path.join(tmp, "one-byte-overlap.vda")
+    _craft_record(arch, 1, 1_000_000, [(1000, 100, bytes(range(100))),
+                                      (5000, 100, bytes(range(100, 200)))])
+    _craft_record(arch, 2, 500_000, [(0, 50, bytes(range(50)))])
+    _craft_record(arch, 1, 1_000_000, [(1099, 10, b"x" * 10)])  # overlaps [1000,1100)
+    ref = ref_scan(arch)
+    line1 = [l for l in ref.splitlines() if l.startswith("image 1 ")][0]
+    check("BROKEN" in line1, "reference rejects the one-byte overlapping image")
+    srv = Server(arch, os.path.join(tmp, "obo.sock"), stats=os.path.join(tmp, "obo-stats.txt"))
+    all_zero = all(is_error_zero(srv, 1, o, n)
+                   for (o, n) in [(0, 100), (1000, 100), (1099, 10), (0, 1_000_000)])
+    check(all_zero, "every range of the one-byte-overlap image fails with zero bytes")
+    st, msg, data = srv.read(2, 0, 60)
+    check(st == OK and data[:50] == bytes(range(50)) and data[50:] == b"\0" * 10,
+          "neighbour image still serves bytes and holes")
+    srv.stop()
+
+    # Case 2: declared extent longer than the payload actually stored; all
+    # CRCs are recomputed, so only the structural length check can catch it.
+    arch2 = os.path.join(tmp, "short-data.vda")
+    _craft_record(arch2, 1, 1_000_000, [(1000, 100, bytes(range(100)))])
+    _craft_record(arch2, 2, 500_000, [(0, 50, bytes(range(50)))])
+    _craft_record(arch2, 1, 1_000_000, [(8000, 100, b"y" * 90)])  # declares 100, stores 90
+    ref2 = ref_scan(arch2)
+    line1b = [l for l in ref2.splitlines() if l.startswith("image 1 ")][0]
+    check("BROKEN" in line1b, "reference rejects the short-data image")
+    srv2 = Server(arch2, os.path.join(tmp, "sd.sock"), stats=os.path.join(tmp, "sd-stats.txt"))
+    all_zero2 = all(is_error_zero(srv2, 1, o, n)
+                    for (o, n) in [(0, 100), (8000, 100), (0, 1_000_000)])
+    check(all_zero2, "every range of the short-data image fails with zero bytes")
+    st, msg, data = srv2.read(2, 0, 50)
+    check(st == OK and data == bytes(range(50)), "neighbour image unaffected by short data")
+    srv2.stop()
+
+
 def test_restart_and_sigterm(tmp):
     print("[lifecycle] SIGTERM exits cleanly and reports stats")
     arch = os.path.join(tmp, "basic.vda")
@@ -417,6 +555,9 @@ def main():
         test_resync(tmp)
         test_large(tmp)
         test_large_broken(tmp)
+        test_fragmented(tmp)
+        test_fragmented_broken(tmp)
+        test_last_record_invalidation(tmp)
         test_restart_and_sigterm(tmp)
     finally:
         if not args.keep:

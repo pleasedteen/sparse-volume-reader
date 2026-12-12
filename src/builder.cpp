@@ -90,7 +90,15 @@ void put_record(Writer& w, uint64_t image_id, uint64_t image_size,
     uint64_t payload = 0;
     for (const auto& e : extents) payload += e.len;
     uint32_t count = (uint32_t)extents.size();
-    uint32_t body_len = vd::kBodyHeader + count * vd::kEntrySize + vd::kBodyFooter + (uint32_t)payload;
+    uint64_t body_len64 = (uint64_t)vd::kBodyHeader + (uint64_t)count * vd::kEntrySize +
+                          vd::kBodyFooter + payload;
+    if (body_len64 < vd::kMinBody || body_len64 > vd::kMaxBody) {
+        fprintf(stderr, "vdarch-build: record body length %" PRIu64 " out of format bounds\n",
+                body_len64);
+        w.fail = true;
+        return;
+    }
+    uint32_t body_len = (uint32_t)body_len64;
     std::vector<uint8_t> frame(vd::kFrameSize);
     memcpy(frame.data(), vd::kMagic, 8);
     vd::put_le32(frame.data() + vd::kOffBodyLen, body_len);
@@ -188,36 +196,59 @@ int main(int argc, char** argv) {
                 return 2;
             }
             std::mt19937_64 rng(seed ^ (im.id * 0x9E3779B97F4A7C15ull));
-            // Split `data` over `count` extents with random weights, cap each
-            // extent so a record can hold a handful of them.
+            // Split `data` over `count` extents with random weights. Every
+            // extent must fit its own address-space band below, so cap each
+            // length at the (guaranteed non-empty) band width as well as at
+            // the per-record payload limit.
             std::vector<double> w(count);
             double sum = 0;
             for (auto& x : w) { x = 0.25 + std::uniform_real_distribution<double>(0, 1)(rng); sum += x; }
             uint64_t left = data;
             std::vector<uint64_t> lens(count);
             for (uint64_t i = 0; i < count; ++i) {
+                uint64_t band_start = (uint64_t)((long double)i * im.size / count);
+                uint64_t band_end = (uint64_t)((long double)(i + 1) * im.size / count);
+                if (band_end > im.size) band_end = im.size;
+                uint64_t band_width = band_end - band_start;
                 uint64_t want = (i + 1 == count) ? left : (uint64_t)(w[i] / sum * (double)data);
-                want = std::max<uint64_t>(want, 8);
+                want = std::max<uint64_t>(want, 1);
                 want = std::min<uint64_t>(want, left);
                 want = std::min<uint64_t>(want, kMaxPayload);
+                want = std::min<uint64_t>(want, band_width);
                 lens[i] = want;
                 left -= want;
             }
-            if (left) lens[count - 1] += left;
+            // Whatever rounding leaves must go somewhere, but it may never
+            // push an extent outside its band (that would make two extents
+            // overlap) or past the per-record payload limit. Spread the
+            // remainder over extents that still have room.
+            for (uint64_t i = 0; left && i < count; ++i) {
+                uint64_t band_start = (uint64_t)((long double)i * im.size / count);
+                uint64_t band_end = (uint64_t)((long double)(i + 1) * im.size / count);
+                if (band_end > im.size) band_end = im.size;
+                uint64_t room = std::min<uint64_t>(kMaxPayload, band_end - band_start);
+                if (room > lens[i]) {
+                    uint64_t add = std::min(left, room - lens[i]);
+                    lens[i] += add;
+                    left -= add;
+                }
+            }
+            if (left) {
+                fprintf(stderr,
+                        "vdarch-build: image %" PRIu64 " cannot fit %" PRIu64
+                        " data bytes in %" PRIu64 " extents\n", im.id, data, count);
+                return 2;
+            }
             // Place extent k inside its own band of the logical address space
-            // so extents are spread across the whole image (large holes)
-            // without ever overlapping.
+            // so extents are spread across the whole image (large holes).
+            // Bands are disjoint by construction, so even random placement
+            // inside a band can never overlap a neighbour.
             std::vector<std::pair<uint64_t, uint64_t>> placed;
             for (uint64_t k = 0; k < count; ++k) {
                 uint64_t len = lens[k];
                 uint64_t band_start = (uint64_t)((long double)k * im.size / count);
                 uint64_t band_end = (uint64_t)((long double)(k + 1) * im.size / count);
                 if (band_end > im.size) band_end = im.size;
-                if (band_end < band_start + len) {
-                    fprintf(stderr, "vdarch-build: image %" PRIu64 " too small for %" PRIu64 " bytes\n",
-                            im.id, data);
-                    return 2;
-                }
                 uint64_t span = band_end - band_start - len;
                 uint64_t off = band_start + (span ? (uint64_t)(rng() % (span + 1)) : 0);
                 placed.push_back({off, len});
@@ -245,25 +276,36 @@ int main(int argc, char** argv) {
     }
 
     std::mt19937_64 rng(seed);
-    // Pack each image's extents into records of at most kMaxPayload bytes,
-    // then interleave all records randomly.
+    // Pack each image's extents into records whose whole *body* (manifest +
+    // payload) stays within the 4 MiB format limit, then interleave all
+    // records randomly. Tracking only the payload here used to let a record
+    // of many small extents overflow body_len past kMaxBody, which every
+    // conforming reader must reject.
     std::vector<RecordPlan> records;
     for (size_t ii = 0; ii < images.size(); ++ii) {
         const auto& im = images[ii];
         RecordPlan cur{ii, {}};
-        size_t payload = 0;
+        size_t body = vd::kBodyHeader + vd::kBodyFooter;
         std::vector<size_t> idx(im.extents.size());
         for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
         std::shuffle(idx.begin(), idx.end(), rng);  // extents out of logical order
         for (size_t e : idx) {
-            if (payload && payload + im.extents[e].len > kMaxPayload) {
+            size_t with = body + vd::kEntrySize + im.extents[e].len;
+            if (!cur.extents.empty() && with > vd::kMaxBody) {
                 std::shuffle(cur.extents.begin(), cur.extents.end(), rng);
                 records.push_back(std::move(cur));
                 cur = RecordPlan{ii, {}};
-                payload = 0;
+                body = vd::kBodyHeader + vd::kBodyFooter;
+                with = body + vd::kEntrySize + im.extents[e].len;
+            }
+            if (with > vd::kMaxBody) {
+                fprintf(stderr,
+                        "vdarch-build: extent of image %" PRIu64 " cannot fit one record\n",
+                        im.id);
+                return 2;
             }
             cur.extents.push_back(e);
-            payload += im.extents[e].len;
+            body = with;
         }
         if (!cur.extents.empty()) {
             std::shuffle(cur.extents.begin(), cur.extents.end(), rng);

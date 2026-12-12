@@ -8,8 +8,11 @@
 
 namespace vd {
 namespace {
-constexpr size_t kFeedChunk = 1u << 20;
+constexpr size_t kFeedChunk = 16u * 1024u;
 // Bytes retained while waiting for the remainder of one maximal record.
+// kMaxRecord already covers a full 4 MiB body; the feed chunk is only the
+// read granularity, so keeping it small trims the window's additive term
+// without affecting which records can be parsed.
 constexpr size_t kHighWater = kMaxRecord + kFeedChunk;
 
 // Look for a trailer in w[FRAME, avail) whose stored body_len places its own
@@ -65,6 +68,11 @@ void RecordScanner::feed(uint64_t off, const uint8_t* data, size_t len) {
         error_ = "archive input is not contiguous";
         return;
     }
+    // One exact reservation at the high-water mark. Letting insert() grow the
+    // buffer on its own doubles past the true need (the whole point of
+    // kHighWater is to cap the live window), which measured above the RSS
+    // budget; a single reserve lands on exactly kHighWater with no overshoot.
+    if (buf_.capacity() < kHighWater) buf_.reserve(kHighWater);
     fed_ += len;
     size_t done = 0;
     while (done < len) {
@@ -302,17 +310,8 @@ void RecordScanner::parse_body(uint64_t image_id, const uint8_t* body, uint64_t 
     }
     uint64_t payload_abs = base_ + head_ + (uint64_t)(body - (buf_.data() + head_)) +
                            kBodyHeader + manifest + kBodyFooter;
-    std::vector<ExtentDesc> extents;
-    extents.reserve(count);
-    uint64_t poff = payload_abs;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t* e = body + kBodyHeader + (uint64_t)i * kEntrySize;
-        uint32_t l = le32(e + 8);
-        extents.push_back({le64(e), l, poff});
-        poff += l;
-    }
     ++records_;
-    on_record(image_id, image_size, extents);
+    on_record(image_id, image_size, body, body_len, payload_abs);
 }
 
 }  // namespace vd
